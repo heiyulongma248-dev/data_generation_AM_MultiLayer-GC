@@ -523,6 +523,84 @@ def animate_sample(ctx, save_dir=None, fps=8, interval_ms=120):
         plt.show()
 
 
+def animate_sample_smooth(ctx, save_dir=None, fps=15, interval_ms=70):
+    """温度场(平滑等值线 contourf) + 功率曲线移动点。
+
+    用 contourf 画离散色块、平滑相邻单元间的折线锯齿(贴近 FE 云图风格)。
+    需 ctx 提供 boundaries/cmap/vmin/vmax(即 build_sample_context 传 temp_min/max/step)。
+    blit=False(contourf 每帧重画)。
+    """
+    traj = ctx["traj"]
+    centers = ctx["centers"]
+    boundaries = ctx.get("boundaries")
+    cmap = ctx["cmap"]
+    vmin, vmax = ctx["vmin"], ctx["vmax"]
+    if boundaries is None:
+        raise ValueError("animate_sample_smooth 需要离散分档：请在 build_sample_context 传 temp_min/temp_max/temp_step")
+    fp = np.asarray(ctx["frame_power"], dtype=np.float64) if ctx.get("frame_power") is not None else None
+    ft = np.asarray(ctx["frame_times"], dtype=np.float64)
+
+    fig = plt.figure(figsize=(6.8, 6))
+    gs = fig.add_gridspec(2, 1, height_ratios=[3.0, 1.2])
+    ax = fig.add_subplot(gs[0, 0])
+    pax = fig.add_subplot(gs[1, 0])
+
+    def _draw(frame_idx):
+        z = np.clip(traj[frame_idx], vmin, vmax)   # 超界并到端点档色
+        return ax.contourf(z, levels=boundaries, cmap=cmap, extend="neither")
+
+    cf = [_draw(0)]
+    ax.set_aspect("equal")
+    ax.axis("off")
+    ax.set_title("temperature")
+    _add_static_guides(ax, ctx)
+    center_marker, = ax.plot([], [], marker="x", color="cyan", markersize=10, markeredgewidth=2.0)
+    cbar = fig.colorbar(cf[0], ax=ax, shrink=0.9, label="Temperature (K)")
+    cbar.set_ticks(boundaries)
+    suptitle = fig.suptitle(_format_frame_title(ctx, 0), fontsize=12)
+
+    if fp is not None:
+        pax.plot(ft, fp, color="tab:red", lw=1.4)
+        pax.set_xlim(float(ft[0]), float(ft[-1]))
+        pmin, pmax = float(np.min(fp)), float(np.max(fp))
+        pad = 0.08 * (pmax - pmin + 1e-9)
+        pax.set_ylim(pmin - pad, pmax + pad)
+        pax.set_xlabel("time (s)")
+        pax.set_ylabel("laser power P(t) [W]")
+        pax.grid(True, alpha=0.3)
+        power_vline = pax.axvline(float(ft[0]), color="gray", lw=0.8, ls="--", alpha=0.7)
+        power_dot, = pax.plot([float(ft[0])], [float(fp[0])], "o", color="black", markersize=7)
+    else:
+        power_vline = power_dot = None
+
+    def _update(frame_idx):
+        try:
+            cf[0].remove()
+        except Exception:
+            for coll in getattr(cf[0], "collections", []):
+                coll.remove()
+        cf[0] = _draw(frame_idx)
+        if centers is not None:
+            row, col = centers[frame_idx]
+            if np.isfinite(row) and np.isfinite(col):
+                center_marker.set_data([col], [row])
+            else:
+                center_marker.set_data([], [])
+        if power_dot is not None:
+            power_dot.set_data([float(ft[frame_idx])], [float(fp[frame_idx])])
+            power_vline.set_xdata([float(ft[frame_idx]), float(ft[frame_idx])])
+        suptitle.set_text(_format_frame_title(ctx, frame_idx))
+
+    ani = animation.FuncAnimation(fig, _update, frames=traj.shape[0], interval=interval_ms, blit=False)
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
+        out_path = os.path.join(save_dir, f"{ctx['sample_tag']}.gif")
+        save_animation(ani, out_path, fps=fps)
+        plt.close(fig)
+    else:
+        plt.show()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Visualize additive heat datasets")
     parser.add_argument("--npz", type=str, required=True)
