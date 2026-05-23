@@ -4,6 +4,7 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
+from materials import Material
 from utils import (
     PHASE_DEPOSITION,
     PHASE_FINAL_COOLING,
@@ -11,89 +12,137 @@ from utils import (
     build_layer_schedule,
     build_substrate_mask,
     build_swept_deposition_mask,
-    build_volumetric_source,
     process_param_vector,
 )
 
+_STEFAN_BOLTZMANN = 5.670374419e-8  # W/(m^2 K^4)
+
 
 class HeatSolver:
-    def __init__(self, grid_cfg, physics_cfg, boundary_cfg, geometry_cfg, output_cfg):
+    """物理化 2D DED 热求解器（公式18，量纲化、温变物性、半隐式后向欧拉）。
+
+    控制方程（每活性单元，[W/m^3]）：
+        rho*cp ∂T/∂t = ∇·(k∇T) - (2h/w)(T-T0) - (2εσ/w)(T^4-T0^4) + q_laser
+    自由面(顶/侧)对流+辐射散热；底部软Robin(h_bottom)代表下方温热已打印件缓慢导热；
+    离面(薄壁两大面)对流+辐射作体积汇(2/w)。半隐式：物性/辐射在迭代温度处线性化，
+    时间项用上一步 T^n。新层按环境温度激活，由 η·P 激光熔化。
+    """
+
+    def __init__(self, grid_cfg, material_cfg, boundary_cfg, geometry_cfg, numerics_cfg, output_cfg):
         self.n = int(grid_cfg["size"])
-        self.dx = float(grid_cfg["dx"])
-        self.dt = float(grid_cfg["dt_internal"])
-        self.alpha = float(physics_cfg["alpha"])
+        self.dx = float(grid_cfg["dx"])  # 物理 [m]
+        self.dt = float(numerics_cfg.get("dt", grid_cfg.get("dt")))
+        self.material = Material(material_cfg)
         self.t_env = float(boundary_cfg["T_env"])
-        self.beta_exposed = float(boundary_cfg["beta_exposed"])
-        self.beta_bottom = float(boundary_cfg["beta_bottom"])
-        self.beta_heat_affected_scale = float(boundary_cfg.get("beta_heat_affected_scale", 1.0))
+        self.h_conv = float(boundary_cfg["h_conv"])
+        self.h_bottom = float(boundary_cfg["h_bottom"])
+        self.radiation_enabled = bool(boundary_cfg.get("radiation_enabled", True))
+        self.eps = float(self.material.emissivity)
+        self.eta = float(self.material.absorptivity)
+        self.sigma = _STEFAN_BOLTZMANN
+        self.w = float(geometry_cfg.get("wall_thickness_m", 0.0025))
         self.substrate_rows = int(geometry_cfg["substrate_rows"])
         self.substrate_mask = build_substrate_mask(grid_cfg, geometry_cfg)
         self.output_cfg = dict(output_cfg)
-        num_frames = int(grid_cfg["num_frames"])
+        self.nonlinear_iters = max(1, int(numerics_cfg.get("nonlinear_iters", 1)))
+        num_frames = int(numerics_cfg.get("num_frames", grid_cfg.get("num_frames", 1)))
         if num_frames < 1:
             raise ValueError(f"num_frames={num_frames} must be >= 1")
         self.num_frames = num_frames
+        ii, jj = np.meshgrid(np.arange(self.n), np.arange(self.n), indexing="ij")
+        self._ii = ii.astype(np.float64)
+        self._jj = jj.astype(np.float64)
 
-    def _beta_for_side(self, i, j, di, dj, source_mask):
-        if di == -1 and i == 0:
-            return self.beta_bottom
-        beta = self.beta_exposed
-        if source_mask[i, j]:
-            beta = beta * self.beta_heat_affected_scale
-        return beta
+    # ---- 物理热源：能量归一化高斯，返回 [W/m^3] 场 ----
+    def _laser_source(self, center_row, center_col, radius_cells, power_W, active_mask):
+        field = np.zeros((self.n, self.n), dtype=np.float64)
+        if power_W <= 0.0:
+            return field
+        r2 = max(float(radius_cells) ** 2, 1e-12)
+        g = np.exp(-2.0 * ((self._ii - center_row) ** 2 + (self._jj - center_col) ** 2) / r2)
+        g = g * active_mask.astype(np.float64)
+        denom = float(g.sum()) * self.dx * self.dx
+        if denom <= 1e-30:
+            return field
+        # 单位深度吸收功率 = eta*P/w；归一化使 Σ field*dx^2 = eta*P/w  -> 沿深度 w 积分得 eta*P
+        field = g * (self.eta * float(power_W) / self.w) / denom
+        return field
 
-    def _assemble_operator(self, active_mask, source_mask):
-        active_positions = np.argwhere(active_mask)
-        count = active_positions.shape[0]
-        if count == 0:
+    # ---- 组装隐式线性系统 A T^{n+1} = b（变系数 + 汇 + 辐射线性化 + BC）----
+    def _assemble(self, active_mask, T_coef, T_old, source_field):
+        pos = np.argwhere(active_mask)
+        m = pos.shape[0]
+        if m == 0:
             raise ValueError("active_mask contains no material cells")
+        idx = -np.ones((self.n, self.n), dtype=np.int64)
+        idx[pos[:, 0], pos[:, 1]] = np.arange(m)
+        i = pos[:, 0]
+        j = pos[:, 1]
+        Tc = T_coef[i, j].astype(np.float64)
+        Told = T_old[i, j].astype(np.float64)
+        kP = np.asarray(self.material.k(Tc), dtype=np.float64)
+        rho_cp = np.asarray(self.material.rho_cp(Tc), dtype=np.float64)
+        dx2 = self.dx * self.dx
+        es = self.eps * self.sigma
 
-        index_map = -np.ones((self.n, self.n), dtype=np.int32)
-        for flat_idx, (i, j) in enumerate(active_positions):
-            index_map[i, j] = flat_idx
+        a_time = rho_cp / self.dt
+        diag = a_time.copy()
+        b = a_time * Told + source_field[i, j]
 
-        rows = []
-        cols = []
-        vals = []
-        const = np.zeros(count, dtype=np.float64)
-        inv_dx2 = 1.0 / (self.dx * self.dx)
+        # 离面汇 (2/w)：对流 + 辐射(线性化)
+        diag += 2.0 * self.h_conv / self.w
+        b += (2.0 * self.h_conv / self.w) * self.t_env
+        if self.radiation_enabled:
+            diag += (8.0 * es / self.w) * Tc ** 3
+            b += (2.0 * es / self.w) * (3.0 * Tc ** 4 + self.t_env ** 4)
 
-        for flat_idx, (i, j) in enumerate(active_positions):
-            diag = -4.0
-            for di, dj in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                ni = i + di
-                nj = j + dj
-                if 0 <= ni < self.n and 0 <= nj < self.n and active_mask[ni, nj]:
-                    rows.append(flat_idx)
-                    cols.append(index_map[ni, nj])
-                    vals.append(1.0)
-                    continue
+        rows, cols, vals = [], [], []
+        n = self.n
+        for di, dj in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ni = i + di
+            nj = j + dj
+            in_dom = (ni >= 0) & (ni < n) & (nj >= 0) & (nj < n)
+            ni_c = np.clip(ni, 0, n - 1)
+            nj_c = np.clip(nj, 0, n - 1)
+            nbr_act = in_dom & active_mask[ni_c, nj_c]
 
-                beta = self._beta_for_side(i, j, di, dj, source_mask)
-                gamma = 1.0 / (1.0 + self.dx * beta)
-                diag += gamma
-                const[flat_idx] += (1.0 - gamma) * self.t_env
+            # 1) 活性邻居：变系数导热
+            if nbr_act.any():
+                kQ = np.asarray(self.material.k(T_coef[ni_c[nbr_act], nj_c[nbr_act]]), dtype=np.float64)
+                kf = 0.5 * (kP[nbr_act] + kQ)
+                coef = kf / dx2
+                diag[nbr_act] += coef
+                rows.append(np.nonzero(nbr_act)[0])
+                cols.append(idx[ni_c[nbr_act], nj_c[nbr_act]])
+                vals.append(-coef)
 
-            rows.append(flat_idx)
-            cols.append(flat_idx)
-            vals.append(diag)
+            # 2) 底部域边界(向下且 i==0)：软 Robin h_bottom（无辐射，下方是温热材料）
+            bottom = (di == -1) & (i == 0) & (~nbr_act)
+            if np.any(bottom):
+                diag[bottom] += self.h_bottom / self.dx
+                b[bottom] += (self.h_bottom / self.dx) * self.t_env
 
-        lap = sp.csr_matrix((vals, (rows, cols)), shape=(count, count), dtype=np.float64) * inv_dx2
-        const *= inv_dx2
+            # 3) 其余非活性面=自由面：对流 + 辐射(线性化)
+            free = (~nbr_act) & (~bottom)
+            if np.any(free):
+                diag[free] += self.h_conv / self.dx
+                b[free] += (self.h_conv / self.dx) * self.t_env
+                if self.radiation_enabled:
+                    Tf = Tc[free]
+                    diag[free] += (4.0 * es / self.dx) * Tf ** 3
+                    b[free] += (es / self.dx) * (3.0 * Tf ** 4 + self.t_env ** 4)
 
-        identity = sp.eye(count, format="csr")
-        r = 0.5 * self.alpha * self.dt
-        a_mat = (identity - r * lap).tocsr()
-        b_mat = (identity + r * lap).tocsr()
-        rhs_const = self.alpha * self.dt * const
-        lu = spla.splu(a_mat.tocsc())
-        return {
-            "positions": active_positions,
-            "index_map": index_map,
-            "b_mat": b_mat,
-            "rhs_const": rhs_const,
-            "lu": lu,
-        }
+        data = [diag]
+        ar = [np.arange(m)]
+        ac = [np.arange(m)]
+        if rows:
+            ar.append(np.concatenate(rows))
+            ac.append(np.concatenate(cols))
+            data.append(np.concatenate(vals))
+        a_mat = sp.csc_matrix(
+            (np.concatenate(data), (np.concatenate(ar), np.concatenate(ac))), shape=(m, m)
+        )
+        return a_mat, b, pos
 
     def _resolve_runtime(self, grid_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg):
         schedule = build_layer_schedule(grid_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg)
@@ -121,27 +170,26 @@ class HeatSolver:
         return PHASE_FINAL_COOLING, None
 
     def solve(self, u0, grid_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg, power_fn=None):
-        scan_speed = float(process_cfg["scan_speed"])
+        scan_speed = float(process_cfg["scan_speed"])  # cells/s
+        radius_cells = float(heat_source_cfg["radius"])
         layer_height = int(round(float(deposition_cfg["height"])))
         schedule, total_steps, save_steps, frame_times = self._resolve_runtime(
-            grid_cfg,
-            geometry_cfg,
-            process_cfg,
-            heat_source_cfg,
-            deposition_cfg,
+            grid_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg
         )
         first_layer = schedule["layers"][0]
         width_cells = int(schedule["width_cells"])
 
         max_step_shift = scan_speed * self.dt
-        if max_step_shift > 2.0 * float(heat_source_cfg["radius"]) + 1e-8:
+        if max_step_shift > 2.0 * radius_cells + 1e-8:
             raise ValueError(
-                f"heat source step shift {max_step_shift:.4f} exceeds diameter {2.0 * heat_source_cfg['radius']:.4f}; "
-                "reduce scan_speed or dt_internal"
+                f"heat source step shift {max_step_shift:.4f} cells exceeds diameter {2.0 * radius_cells:.4f}; "
+                "reduce scan_speed or dt"
             )
 
         u = np.asarray(u0, dtype=np.float64).copy()
         active_mask = self.substrate_mask.copy()
+        # 非活性区域统一为环境温度
+        u[~active_mask] = self.t_env
         record_masks = self.output_cfg["save_active_masks"] or self.output_cfg["save_activation_times"]
         active_mask_history = []
         source_centers = []
@@ -150,9 +198,9 @@ class HeatSolver:
         frame_power = []
         saved_layer_indices = []
         saved_phase_codes = []
-
-        t_birth = float(process_cfg["T_birth"])
         layer_width_cells = width_cells
+
+        nominal_power = float(heat_source_cfg.get("peak_value", heat_source_cfg.get("laser_power_W", 0.0)))
 
         for step in range(total_steps):
             t_mid = (step + 0.5) * self.dt
@@ -162,24 +210,21 @@ class HeatSolver:
             birth_center_col = np.nan
             source_center_row = np.nan
             source_center_col = np.nan
-            birth_mask = np.zeros((self.n, self.n), dtype=bool)
             next_active_mask = active_mask
             source_field = np.zeros((self.n, self.n), dtype=np.float64)
-            applied_peak = 0.0
+            applied_power = 0.0
 
             if phase_code == PHASE_DEPOSITION and active_layer is not None:
                 progressed = min(max(t_mid - active_layer["scan_start"], 0.0), active_layer["travel_time"])
                 center_col = active_layer["center_start"] + active_layer["direction_sign"] * scan_speed * progressed
                 birth_start_time = min(
-                    max(step * self.dt - active_layer["scan_start"], 0.0),
-                    active_layer["travel_time"],
+                    max(step * self.dt - active_layer["scan_start"], 0.0), active_layer["travel_time"]
                 )
                 birth_start_center_col = (
                     active_layer["center_start"] + active_layer["direction_sign"] * scan_speed * birth_start_time
                 )
                 birth_time = min(
-                    max((step + 1.0) * self.dt - active_layer["scan_start"], 0.0),
-                    active_layer["travel_time"],
+                    max((step + 1.0) * self.dt - active_layer["scan_start"], 0.0), active_layer["travel_time"]
                 )
                 birth_center_col = (
                     active_layer["center_start"] + active_layer["direction_sign"] * scan_speed * birth_time
@@ -196,34 +241,25 @@ class HeatSolver:
                 new_birth = birth_mask & (~active_mask)
                 next_active_mask = active_mask | birth_mask
                 if np.any(new_birth):
-                    u[new_birth] = np.maximum(u[new_birth], t_birth)
+                    # 环境温度激活：新材料初始为 T0，由激光熔化（不再钉死 T_birth）
+                    u[new_birth] = self.t_env
                 source_center_row = float(active_layer["source_row"])
                 source_center_col = float(center_col)
-                applied_peak = (float(power_fn(t_mid)) if power_fn is not None
-                                else float(heat_source_cfg["peak_value"]))
-                source_field = build_volumetric_source(
-                    {"size": self.n},
-                    active_layer["source_row"],
-                    center_col,
-                    heat_source_cfg,
-                    next_active_mask,
-                    peak_value=applied_peak,
+                applied_power = float(power_fn(t_mid)) if power_fn is not None else nominal_power
+                source_field = self._laser_source(
+                    active_layer["source_row"], center_col, radius_cells, applied_power, next_active_mask
                 )
 
-            if applied_peak > 0.0:
-                heat_zone_mask = source_field > (0.05 * applied_peak)
-            else:
-                heat_zone_mask = np.zeros_like(source_field, dtype=bool)
-            operator = self._assemble_operator(next_active_mask, heat_zone_mask)
-
-            u_vec = u[next_active_mask]
-            rhs_source = self.dt * source_field[next_active_mask]
-            rhs = operator["b_mat"] @ u_vec + operator["rhs_const"] + rhs_source
-            u_new_vec = operator["lu"].solve(rhs)
-
-            new_u = np.full_like(u, self.t_env)
-            positions = operator["positions"]
-            new_u[positions[:, 0], positions[:, 1]] = u_new_vec
+            # 半隐式后向欧拉（nonlinear_iters>1 时做 Picard 迭代）
+            t_old = u
+            t_coef = u
+            new_u = None
+            for _ in range(self.nonlinear_iters):
+                a_mat, b_vec, pos = self._assemble(next_active_mask, t_coef, t_old, source_field)
+                x = spla.spsolve(a_mat.tocsc(), b_vec)
+                new_u = np.full((self.n, self.n), self.t_env, dtype=np.float64)
+                new_u[pos[:, 0], pos[:, 1]] = x
+                t_coef = new_u
             u = new_u
             active_mask = next_active_mask
 
@@ -234,7 +270,7 @@ class HeatSolver:
                 source_centers.append(np.array([source_center_row, source_center_col], dtype=np.float32))
                 birth_centers.append(np.array([birth_center_row, birth_center_col], dtype=np.float32))
                 saved_phase_codes.append(int(phase_code))
-                frame_power.append(float(applied_peak))
+                frame_power.append(float(applied_power))
                 if phase_code == PHASE_DEPOSITION and active_layer is not None:
                     saved_layer_indices.append(int(active_layer["layer_index"]))
                 else:
@@ -301,9 +337,8 @@ def generate_sample(
     u0, meta = sample_initial_temperature(grid_cfg, boundary_cfg, geometry_cfg, sampling_cfg, solver.substrate_mask, rng)
     u0[solver.substrate_mask] = np.maximum(u0[solver.substrate_mask], boundary_cfg["T_env"])
 
-    # ---- 时变功率曲线（第一版变功率）----
-    # mode=constant 时 power_fn=None，求解器走原恒功率路径（行为与现状逐位一致）。
-    heat_source_cfg = dict(heat_source_cfg)  # 局部拷贝，避免改到调用方的 dict
+    # ---- 时变功率曲线（单位：瓦特）。mode=constant 时 power_fn=None，用额定 laser_power_W ----
+    heat_source_cfg = dict(heat_source_cfg)  # 局部拷贝
     mode = str(heat_source_cfg.get("power_profile_mode", "constant")).strip().lower()
     power_fn = None
     if mode == "constant":
@@ -318,7 +353,7 @@ def generate_sample(
         peak_range = heat_source_cfg["peak_range"]
         bounds = {
             "base_range": tuple(heat_source_cfg.get("power_base_range", peak_range)),
-            "amp_range": tuple(heat_source_cfg.get("power_amp_range", (0.0, 2000.0))),
+            "amp_range": tuple(heat_source_cfg.get("power_amp_range", (0.0, 0.0))),
             "p_min": float(peak_range[0]),
             "p_max": float(peak_range[1]),
         }
@@ -329,8 +364,7 @@ def generate_sample(
         }
         profile = sample_power_profile(mode, rng, t_end_curve, bounds, params)
         power_fn = profile["power_fn"]
-        # 代表性标量进 process_params 的 source_peak 槽（旧消费端兼容）。
-        heat_source_cfg["peak_value"] = profile["P0"]
+        heat_source_cfg["peak_value"] = profile["P0"]  # 代表性标量进 process_params
         profile_meta = {
             "power_profile_mode": mode,
             "power_P0": float(profile["P0"]),
@@ -350,11 +384,7 @@ def generate_sample(
         power_fn=power_fn,
     )
     param_names, param_values = process_param_vector(
-        boundary_cfg,
-        geometry_cfg,
-        process_cfg,
-        heat_source_cfg,
-        deposition_cfg,
+        boundary_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg
     )
 
     meta = copy.deepcopy(meta)
@@ -362,10 +392,10 @@ def generate_sample(
         {
             "scan_direction": process_cfg["scan_direction"],
             "scan_speed": process_cfg["scan_speed"],
-            "source_peak": heat_source_cfg["peak_value"],
-            "source_radius": heat_source_cfg["radius"],
-            "delta": process_cfg["delta"],
-            "T_birth": process_cfg["T_birth"],
+            "scan_speed_mm_s": process_cfg.get("scan_speed_mm_s", None),
+            "source_peak_W": heat_source_cfg["peak_value"],
+            "beam_radius_mm": heat_source_cfg.get("beam_radius_mm", None),
+            "absorptivity": heat_source_cfg.get("absorptivity", None),
             "substrate_rows": geometry_cfg["substrate_rows"],
             "layer_height": solve_out["layer_height"],
             "source_row": solve_out["source_row"],
