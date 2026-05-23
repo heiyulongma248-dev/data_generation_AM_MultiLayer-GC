@@ -1,0 +1,95 @@
+[dataset]
+name = ded_heat_2d
+num_samples_train = 100
+num_samples_val = 50
+save_path = ./datasets
+dtype = float32
+
+[grid]
+size = 128
+t_end = 3.0
+dt_internal = 0.01
+num_frames = 300
+
+[physics]
+alpha = 0.01
+
+[boundary]
+type = robin
+T_env = 23.0
+beta_exposed = 1.0
+beta_bottom = 2.0
+beta_heat_affected_scale = 1.0
+
+[geometry]
+substrate_rows = 60
+part_height_max = 66
+num_layers = 11
+
+[process]
+scan_direction = left_to_right
+alternate_direction = true
+scan_speed_mode = fixed
+scan_speed = 40.0
+scan_speed_range = 32.0, 48.0
+start_col = 0
+end_col = 127
+delta = 0.0
+T_birth = 1200.0
+inter_layer_dwell = 0.0
+final_cooldown = 2.0
+
+[heat_source]
+enabled = true
+peak_mode = range
+peak_value = 5000.0
+peak_range = 100.0, 7000.0
+radius = 4.0
+# ---- 时变功率（第一版变功率）----
+# power_profile_mode: constant=旧行为(恒功率) | gp | fourier | spline
+power_profile_mode = constant
+# P0 基准功率范围(默认=peak_range)；A 波动幅度范围(绝对功率单位)
+power_base_range = 100.0, 7000.0
+power_amp_range  = 0.0, 2000.0
+# 平滑度: GP 相关长度(占总时长比例) / Fourier 低频模数 / Spline 控制点数
+power_gp_lengthscale = 0.25
+power_fourier_modes  = 3
+power_spline_knots   = 5
+# ---- 多模式混合(可选, Task 8) ----
+# 留空 = 全部用上面的 power_profile_mode；否则按权重分配每种"精确个数"。
+# 例: power_profile_mix = constant:1, gp:1, fourier:1, spline:2  (100 样本 -> 20/20/20/40)
+power_profile_mix =
+
+[deposition]
+height = 6.0
+width = 0.0
+
+[sampling]
+init_mode = layered_measured_like
+background_temp_range = 100.0, 200.0
+top_band_count_range = 1, 2
+top_band_peak_range = 600.0, 700.0
+top_band_depth_range = 1.0, 8.0
+top_band_thickness_range = 15.0, 30.0
+top_band_width_range = 40.0, 90.0
+shallow_hotspot_count_range = 1, 2
+shallow_hotspot_peak_range = 50.0, 100.0
+shallow_hotspot_radius_range = 9.0, 15.0
+shallow_hotspot_depth_range = 0.0, 12.0
+deep_hotspot_count_range = 1, 2
+deep_hotspot_peak_range = 700.0, 800.0
+deep_hotspot_radius_range = 6.0, 12.0
+deep_hotspot_depth_range = 20.0, 40.0
+T_max = 1400.0
+
+[output]
+save_active_masks = true
+save_activation_times = true
+save_source_centers = true
+save_birth_centers = true
+save_substrate_mask = true
+# 生成时自动把每个样本的功率-时间曲线画图保存到 datasets/<name>/power_plots/
+save_power_plots = true
+
+[seed]
+global_seed = 42

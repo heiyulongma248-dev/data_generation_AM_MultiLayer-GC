@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated / large artifacts (data, plots, animations)
+datasets/
+vis_output/
+*.npz
+*.npy
+*.gif
+
+# Temp scratch
+__tmp_*/
+__paper.txt
+
+# Editor / IDE / local agent settings
+.idea/
+.vscode/
+.claude/
