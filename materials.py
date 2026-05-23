@@ -32,6 +32,7 @@ class Material:
         self.solidus = float(c["solidus"])
         self.liquidus = float(c["liquidus"])
         self.latent_heat = float(c.get("latent_heat", 0.0))
+        self.latent_enabled = bool(c.get("latent_heat_enabled", False))
         self.emissivity = float(c["emissivity"])
         self.absorptivity = float(c["absorptivity"])
 
@@ -39,9 +40,40 @@ class Material:
         T = np.asarray(T, dtype=np.float64)
         return _scalarize(np.maximum(self.k_a * T + self.k_b, _MIN_POS))
 
-    def cp(self, T):
+    def cp_sensible(self, T):
+        """显热比热(不含潜热) cp_a*T+cp_b。"""
         T = np.asarray(T, dtype=np.float64)
         return _scalarize(np.maximum(self.cp_a * T + self.cp_b, _MIN_POS))
+
+    def liquid_fraction(self, T):
+        """液相分数 f_l(T)：固相线下=0，液相线上=1，熔程内用 smoothstep(3x^2-2x^3) 平滑过渡。"""
+        T = np.asarray(T, dtype=np.float64)
+        if self.liquidus <= self.solidus:
+            fl = (T >= self.liquidus).astype(np.float64)
+        else:
+            x = np.clip((T - self.solidus) / (self.liquidus - self.solidus), 0.0, 1.0)
+            fl = x * x * (3.0 - 2.0 * x)  # smoothstep, C1, 端点导数为 0
+        return _scalarize(fl)
+
+    def _dfl_dT(self, T):
+        """d f_l / dT。smoothstep 导数 = 6x(1-x)/(Tl-Ts)，熔程外为 0。∫_Ts^Tl dfl dT = 1。"""
+        T = np.asarray(T, dtype=np.float64)
+        if self.liquidus <= self.solidus:
+            return np.zeros_like(T)
+        width = self.liquidus - self.solidus
+        x = np.clip((T - self.solidus) / width, 0.0, 1.0)
+        return (6.0 * x * (1.0 - x)) / width
+
+    def cp(self, T):
+        """有效比热：显热 + (开启潜热时)熔程内的等效比热鼓包 L*df_l/dT。
+
+        鼓包面积 ∫_Ts^Tl L*(df_l/dT) dT = L，能量自洽。求解器经 rho_cp 自动用到。
+        """
+        T = np.asarray(T, dtype=np.float64)
+        base = self.cp_a * T + self.cp_b
+        if self.latent_enabled and self.latent_heat > 0.0:
+            base = base + self.latent_heat * self._dfl_dT(T)
+        return _scalarize(np.maximum(base, _MIN_POS))
 
     def rho(self, T):
         T = np.asarray(T, dtype=np.float64)

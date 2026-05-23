@@ -74,3 +74,46 @@ def test_alpha_helper():
     # 热扩散率 alpha = k/(rho*cp)，室温应在 ~3-4e-6 m^2/s 量级
     a = m.alpha(298.0)
     assert 2.5e-6 < a < 5.0e-6
+
+
+# ---- 潜热（等效比热法）----
+
+def _cfg_latent(enabled=True):
+    c = _cfg()
+    c["latent_heat_enabled"] = enabled
+    return c
+
+
+def test_latent_disabled_by_default():
+    m = Material(_cfg())                 # 无 latent_heat_enabled -> 默认关
+    assert m.latent_enabled is False
+    T = np.linspace(1600, 1750, 30)
+    assert np.allclose(m.cp(T), m.cp_sensible(T))   # 关闭时 cp==显热
+
+
+def test_latent_bump_inside_mushy_only():
+    m = Material(_cfg_latent(True))
+    # 熔程外(固/液)无鼓包；熔程内 cp 显著抬高
+    assert abs(m.cp(1000.0) - m.cp_sensible(1000.0)) < 1e-6     # 固相
+    assert abs(m.cp(2000.0) - m.cp_sensible(2000.0)) < 1e-6     # 液相
+    mid = 0.5 * (1658.0 + 1723.0)
+    assert m.cp(mid) > 3.0 * m.cp_sensible(mid)                 # 熔程内大鼓包
+
+
+def test_latent_integral_equals_L():
+    m = Material(_cfg_latent(True))
+    Ts, Tl, L = 1658.0, 1723.0, 260000.0
+    T = np.linspace(Ts - 50, Tl + 50, 200001)
+    extra = m.cp(T) - m.cp_sensible(T)       # 等效比热鼓包
+    area = np.trapz(extra, T)                # ∫ (cp_eff - cp_sens) dT 应 = L
+    assert abs(area - L) / L < 1e-3
+
+
+def test_liquid_fraction_monotone_endpoints():
+    m = Material(_cfg_latent(True))
+    assert m.liquid_fraction(1600.0) == 0.0
+    assert m.liquid_fraction(1800.0) == 1.0
+    T = np.linspace(1658.0, 1723.0, 50)
+    fl = m.liquid_fraction(T)
+    assert np.all(np.diff(fl) >= -1e-12)     # 单调不减
+    assert abs(fl[0] - 0.0) < 1e-9 and abs(fl[-1] - 1.0) < 1e-9

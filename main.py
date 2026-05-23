@@ -95,6 +95,7 @@ def load_config(config_path):
         "solidus": cfg.getfloat("material", "solidus"),
         "liquidus": cfg.getfloat("material", "liquidus"),
         "latent_heat": cfg.getfloat("material", "latent_heat", fallback=0.0),
+        "latent_heat_enabled": cfg.getboolean("material", "latent_heat_enabled", fallback=False),
         "emissivity": cfg.getfloat("material", "emissivity"),
         "absorptivity": cfg.getfloat("material", "absorptivity"),
     }
