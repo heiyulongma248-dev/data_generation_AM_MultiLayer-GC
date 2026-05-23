@@ -74,7 +74,8 @@ def summarize(payload):
         print(f"meta[0]: {payload['metas'][0]}")
 
 
-def build_sample_context(payload, sample_idx, cmap="hot", show_overlay=True, show_guides=True, fixed_colorbar=True):
+def build_sample_context(payload, sample_idx, cmap="hot", show_overlay=True, show_guides=True, fixed_colorbar=True,
+                         temp_min=None, temp_max=None, temp_step=None):
     inputs = payload["inputs"]
     solutions = payload["solutions"]
     frame_times = payload.get("frame_times")
@@ -129,7 +130,24 @@ def build_sample_context(payload, sample_idx, cmap="hot", show_overlay=True, sho
         if frame_power.ndim == 2:
             frame_power = frame_power[sample_idx]
 
-    if fixed_colorbar:
+    norm = None
+    cmap_obj = cmap
+    boundaries = None
+    if temp_step is not None and temp_min is not None and temp_max is not None:
+        import matplotlib as mpl
+
+        boundaries = list(np.arange(float(temp_min), float(temp_max), float(temp_step)))
+        if not boundaries or boundaries[-1] < float(temp_max):
+            boundaries.append(float(temp_max))
+        ncolors = max(len(boundaries) - 1, 1)
+        try:
+            cmap_obj = mpl.colormaps[cmap].resampled(ncolors)
+        except Exception:
+            cmap_obj = mpl.cm.get_cmap(cmap, ncolors)
+        norm = mpl.colors.BoundaryNorm(boundaries, ncolors, clip=True)   # 超界裁到端点色
+        vmin, vmax = float(temp_min), float(temp_max)
+        fixed_colorbar = True
+    elif fixed_colorbar:
         vmin = float(min(init_frame.min(), traj.min()))
         vmax = float(max(init_frame.max(), traj.max()))
     else:
@@ -161,7 +179,9 @@ def build_sample_context(payload, sample_idx, cmap="hot", show_overlay=True, sho
         "frame_phase_codes": np.asarray(phase_codes) if phase_codes is not None else None,
         "phase_code_to_name": dict(PHASE_CODE_TO_NAME),
         "substrate_mask": substrate_mask,
-        "cmap": cmap,
+        "cmap": cmap_obj,
+        "norm": norm,
+        "boundaries": boundaries,
         "show_overlay": show_overlay,
         "show_guides": show_guides,
         "fixed_colorbar": fixed_colorbar,
@@ -337,21 +357,26 @@ def animate_sample(ctx, save_dir=None, fps=8, interval_ms=120):
     traj = ctx["traj"]
     masks = ctx["masks"]
     centers = ctx["centers"]
-    n_panels = 3 if ctx["show_overlay"] else 2
+    has_mask = masks is not None
+    n_panels = 1 + (1 if has_mask else 0) + (1 if ctx["show_overlay"] else 0)
     frame_power_series = ctx.get("frame_power")
     has_power = frame_power_series is not None
+    fig_w = max(6.5, 4.8 * n_panels + 1.5)
     if has_power:
-        fig = plt.figure(figsize=(14 if ctx["show_overlay"] else 10, 6))
+        fig = plt.figure(figsize=(fig_w, 6))
         gs = fig.add_gridspec(2, n_panels, height_ratios=[3.0, 1.2])
         axes = np.array([fig.add_subplot(gs[0, c]) for c in range(n_panels)])
         power_ax = fig.add_subplot(gs[1, :])
     else:
-        fig, axes = plt.subplots(1, n_panels, figsize=(14 if ctx["show_overlay"] else 10, 4))
+        fig, axes = plt.subplots(1, n_panels, figsize=(fig_w, 4))
         axes = np.atleast_1d(axes)
         power_ax = None
 
     initial_temp = traj[0]
-    if ctx["fixed_colorbar"]:
+    _norm = ctx.get("norm")
+    if _norm is not None:
+        im_temp = axes[0].imshow(initial_temp, origin="lower", cmap=ctx["cmap"], norm=_norm, animated=True)
+    elif ctx["fixed_colorbar"]:
         im_temp = axes[0].imshow(
             initial_temp, origin="lower", cmap=ctx["cmap"], vmin=ctx["vmin"], vmax=ctx["vmax"], animated=True
         )
@@ -382,7 +407,9 @@ def animate_sample(ctx, save_dir=None, fps=8, interval_ms=120):
     overlay_contour_state = {"artists": []}
     if ctx["show_overlay"]:
         overlay_ax = axes[-1]
-        if ctx["fixed_colorbar"]:
+        if _norm is not None:
+            im_overlay = overlay_ax.imshow(initial_temp, origin="lower", cmap=ctx["cmap"], norm=_norm, animated=True)
+        elif ctx["fixed_colorbar"]:
             im_overlay = overlay_ax.imshow(
                 initial_temp, origin="lower", cmap=ctx["cmap"], vmin=ctx["vmin"], vmax=ctx["vmax"], animated=True
             )
@@ -398,7 +425,9 @@ def animate_sample(ctx, save_dir=None, fps=8, interval_ms=120):
             overlay_contour_state["artists"] = [contour] if contour is not None else []
         overlay_center = _draw_center(overlay_ax, centers[0] if centers is not None else None)
 
-    fig.colorbar(im_temp, ax=axes.ravel().tolist(), shrink=0.85, label="Temperature (K)")
+    _cbar = fig.colorbar(im_temp, ax=axes.ravel().tolist(), shrink=0.85, label="Temperature (K)")
+    if ctx.get("boundaries") is not None:
+        _cbar.set_ticks(ctx["boundaries"])
     suptitle = fig.suptitle(_format_frame_title(ctx, 0), fontsize=13)
 
     power_dot = None
