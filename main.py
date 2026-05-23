@@ -25,9 +25,29 @@ def _parse_range(raw_value, cast=float, allow_equal=False):
     return low, high
 
 
-def load_config(config_path):
+def _read_config(config_path):
+    """支持 config_path 为目录(合并读取其中所有 *.ini, 按文件名排序) 或单个文件。"""
     cfg = configparser.ConfigParser()
-    cfg.read(config_path, encoding="utf-8-sig")
+    if os.path.isdir(config_path):
+        import glob
+
+        files = sorted(glob.glob(os.path.join(config_path, "*.ini")))
+        if not files:
+            raise FileNotFoundError(f"no .ini files found in config dir {config_path!r}")
+        cfg.read(files, encoding="utf-8-sig")
+    else:
+        cfg.read(config_path, encoding="utf-8-sig")
+    return cfg
+
+
+def load_config(config_path):
+    """读取物理化多文件配置（目录）或单文件，返回 12 元组配置字典。
+
+    物理单位(mm/s/W/K) 在此处统一换算：几何 mm->整数格、工艺 mm/s->cells/s。
+    返回顺序: dataset, grid, material, boundary, geometry, process,
+              heat_source, deposition, sampling, numerics, output, seed
+    """
+    cfg = _read_config(config_path)
 
     dataset_cfg = {
         "name": cfg.get("dataset", "name"),
@@ -36,61 +56,107 @@ def load_config(config_path):
         "save_path": cfg.get("dataset", "save_path"),
         "dtype": cfg.get("dataset", "dtype"),
     }
-    grid_cfg = {
-        "size": cfg.getint("grid", "size"),
-        "t_end": cfg.getfloat("grid", "t_end"),
-        "dt_internal": cfg.getfloat("grid", "dt_internal"),
-        "num_frames": cfg.getint("grid", "num_frames"),
-    }
-    grid_cfg["dx"] = 1.0 / max(grid_cfg["size"] - 1, 1)
 
-    physics_cfg = {"alpha": cfg.getfloat("physics", "alpha")}
+    # ---- 几何：物理 mm -> 整数格（正方形网格）----
+    dx_mm = cfg.getfloat("geometry", "dx_mm")
+    domain_w = cfg.getfloat("geometry", "domain_width_mm")
+    domain_h = cfg.getfloat("geometry", "domain_height_mm")
+    size = int(round(max(domain_w, domain_h) / dx_mm)) + 1  # 点数；间隔数 = size-1
+    dx_m = dx_mm / 1000.0
+    substrate_rows = int(round(cfg.getfloat("geometry", "initial_printed_height_mm") / dx_mm))
+    layer_height_cells = max(1, int(round(cfg.getfloat("geometry", "layer_height_mm") / dx_mm)))
+    num_layers = cfg.getint("geometry", "num_layers")
+    wall_thickness_m = cfg.getfloat("geometry", "wall_thickness_mm") / 1000.0
+
+    numerics_cfg = {
+        "dt": cfg.getfloat("numerics", "dt_s"),
+        "num_frames": cfg.getint("numerics", "num_frames"),
+        "time_scheme": cfg.get("numerics", "time_scheme", fallback="backward_euler").strip().lower(),
+        "nonlinear_iters": cfg.getint("numerics", "nonlinear_iters", fallback=1),
+    }
+
+    grid_cfg = {
+        "size": size,
+        "dx": dx_m,                       # 物理 [m]，给求解器拉普拉斯
+        "dx_mm": dx_mm,
+        "dt": numerics_cfg["dt"],
+        "dt_internal": numerics_cfg["dt"],  # 兼容别名
+        "num_frames": numerics_cfg["num_frames"],
+        "t_end": 0.0,                     # legacy：不用旧 t_end 推断冷却
+    }
+
+    material_cfg = {
+        "name": cfg.get("material", "name", fallback="316L"),
+        "density": cfg.getfloat("material", "density"),
+        "k_a": cfg.getfloat("material", "k_a"),
+        "k_b": cfg.getfloat("material", "k_b"),
+        "cp_a": cfg.getfloat("material", "cp_a"),
+        "cp_b": cfg.getfloat("material", "cp_b"),
+        "solidus": cfg.getfloat("material", "solidus"),
+        "liquidus": cfg.getfloat("material", "liquidus"),
+        "latent_heat": cfg.getfloat("material", "latent_heat", fallback=0.0),
+        "emissivity": cfg.getfloat("material", "emissivity"),
+        "absorptivity": cfg.getfloat("material", "absorptivity"),
+    }
+
     boundary_cfg = {
-        "type": cfg.get("boundary", "type", fallback="robin"),
-        "T_env": cfg.getfloat("boundary", "T_env"),
-        "beta_exposed": cfg.getfloat("boundary", "beta_exposed"),
-        "beta_bottom": cfg.getfloat("boundary", "beta_bottom"),
-        "beta_heat_affected_scale": cfg.getfloat("boundary", "beta_heat_affected_scale", fallback=1.0),
+        "T_env": cfg.getfloat("boundary", "T_env_K"),
+        "h_conv": cfg.getfloat("boundary", "h_conv"),
+        "h_bottom": cfg.getfloat("boundary", "h_bottom"),
+        "radiation_enabled": cfg.getboolean("boundary", "radiation_enabled", fallback=True),
     }
+
     geometry_cfg = {
-        "substrate_rows": cfg.getint("geometry", "substrate_rows"),
-        "part_height_max": cfg.getint("geometry", "part_height_max", fallback=0),
-        "num_layers": cfg.getint("geometry", "num_layers", fallback=1),
+        "substrate_rows": substrate_rows,
+        "num_layers": num_layers,
+        "part_height_max": num_layers * layer_height_cells,
+        "wall_thickness_m": wall_thickness_m,
     }
+
+    # ---- 工艺：mm/s, mm -> cells ----
+    scan_speed_cells = cfg.getfloat("process", "scan_speed_mm_s") / dx_mm
+    start_col = int(round(cfg.getfloat("process", "start_col_mm") / dx_mm))
+    end_col = min(int(round(cfg.getfloat("process", "end_col_mm") / dx_mm)), size - 1)
     process_cfg = {
         "scan_direction": cfg.get("process", "scan_direction").strip(),
-        "scan_speed_mode": cfg.get("process", "scan_speed_mode", fallback="fixed").strip().lower(),
-        "scan_speed": cfg.getfloat("process", "scan_speed"),
-        "scan_speed_range": _parse_range(cfg.get("process", "scan_speed_range", fallback="1.0, 2.0")),
-        "start_col": cfg.getint("process", "start_col"),
-        "end_col": cfg.getint("process", "end_col"),
-        "delta": cfg.getfloat("process", "delta", fallback=0.0),
-        "T_birth": cfg.getfloat("process", "T_birth"),
-        "inter_layer_dwell": cfg.getfloat("process", "inter_layer_dwell", fallback=0.0),
-        "final_cooldown": cfg.getfloat("process", "final_cooldown", fallback=0.0),
+        "scan_speed_mode": "fixed",
+        "scan_speed": scan_speed_cells,
+        "scan_speed_range": (scan_speed_cells, scan_speed_cells),
+        "start_col": start_col,
+        "end_col": end_col,
+        "delta": cfg.getfloat("process", "delta_mm", fallback=0.0) / dx_mm,
+        "inter_layer_dwell": cfg.getfloat("process", "inter_layer_dwell_s", fallback=0.0),
+        "final_cooldown": cfg.getfloat("process", "final_cooldown_s", fallback=0.0),
         "alternate_direction": cfg.getboolean("process", "alternate_direction", fallback=True),
+        "scan_speed_mm_s": cfg.getfloat("process", "scan_speed_mm_s"),
     }
+
+    # ---- 热源：W, mm -> cells；吸收率取自 material ----
+    radius_cells = cfg.getfloat("heat_source", "beam_radius_mm") / dx_mm
+    power_min = cfg.getfloat("heat_source", "power_min_W", fallback=0.0)
+    power_max = cfg.getfloat("heat_source", "power_max_W")
     heat_source_cfg = {
-        "enabled": cfg.getboolean("heat_source", "enabled"),
+        "enabled": True,
         "peak_mode": cfg.get("heat_source", "peak_mode", fallback="fixed").strip().lower(),
-        "peak_value": cfg.getfloat("heat_source", "peak_value"),
-        "peak_range": _parse_range(cfg.get("heat_source", "peak_range", fallback="1.0, 2.0")),
-        "radius": cfg.getfloat("heat_source", "radius"),
-        # ---- 时变功率（第一版变功率）----
+        "peak_value": cfg.getfloat("heat_source", "laser_power_W"),  # 额定 P [W]
+        "peak_range": (power_min, power_max),                        # 裁剪界 [W]
+        "radius": radius_cells,
+        "beam_radius_mm": cfg.getfloat("heat_source", "beam_radius_mm"),
+        "laser_power_W": cfg.getfloat("heat_source", "laser_power_W"),
+        "absorptivity": material_cfg["absorptivity"],
         "power_profile_mode": cfg.get("heat_source", "power_profile_mode", fallback="constant").strip().lower(),
         "power_base_range": _parse_range(
-            cfg.get("heat_source", "power_base_range",
-                    fallback=cfg.get("heat_source", "peak_range", fallback="1.0, 2.0"))),
+            cfg.get("heat_source", "power_base_range", fallback=f"{power_min}, {power_max}")),
         "power_amp_range": _parse_range(
-            cfg.get("heat_source", "power_amp_range", fallback="0.0, 2000.0"), allow_equal=True),
+            cfg.get("heat_source", "power_amp_range", fallback="0.0, 0.0"), allow_equal=True),
         "power_gp_lengthscale": cfg.getfloat("heat_source", "power_gp_lengthscale", fallback=0.25),
         "power_fourier_modes": cfg.getint("heat_source", "power_fourier_modes", fallback=3),
         "power_spline_knots": cfg.getint("heat_source", "power_spline_knots", fallback=5),
         "power_profile_mix": cfg.get("heat_source", "power_profile_mix", fallback="").strip(),
     }
     deposition_cfg = {
-        "height": cfg.getfloat("deposition", "height", fallback=0.0),
-        "width": cfg.getfloat("deposition", "width", fallback=0.0),
+        "height": float(layer_height_cells),
+        "width": 0.0,
     }
     sampling_cfg = {
         "init_mode": cfg.get("sampling", "init_mode", fallback="layered_measured_like").strip().lower(),
@@ -132,27 +198,26 @@ def load_config(config_path):
     return (
         dataset_cfg,
         grid_cfg,
-        physics_cfg,
+        material_cfg,
         boundary_cfg,
         geometry_cfg,
         process_cfg,
         heat_source_cfg,
         deposition_cfg,
         sampling_cfg,
+        numerics_cfg,
         output_cfg,
         seed_cfg,
     )
 
 
-def apply_overrides(dataset_cfg, physics_cfg, seed_cfg, heat_source_cfg, output_cfg, args):
+def apply_overrides(dataset_cfg, seed_cfg, heat_source_cfg, output_cfg, args):
     if args.num_samples_train is not None:
         dataset_cfg["num_samples_train"] = args.num_samples_train
     if args.num_samples_val is not None:
         dataset_cfg["num_samples_val"] = args.num_samples_val
     if args.save_path is not None:
         dataset_cfg["save_path"] = args.save_path
-    if args.alpha is not None:
-        physics_cfg["alpha"] = args.alpha
     if args.global_seed is not None:
         seed_cfg["global_seed"] = args.global_seed
     if args.power_profile_mode is not None:
@@ -195,7 +260,7 @@ def _save_dataset(
     arrays,
     dataset_cfg,
     grid_cfg,
-    physics_cfg,
+    material_cfg,
     boundary_cfg,
     geometry_cfg,
     process_cfg,
@@ -209,7 +274,7 @@ def _save_dataset(
     payload["metas"] = np.array([json.dumps(meta) for meta in arrays["metas"]])
     payload["config_dataset"] = str(dataset_cfg)
     payload["config_grid"] = str(grid_cfg)
-    payload["config_physics"] = str(physics_cfg)
+    payload["config_material"] = str(material_cfg)
     payload["config_boundary"] = str(boundary_cfg)
     payload["config_geometry"] = str(geometry_cfg)
     payload["config_process"] = str(process_cfg)
@@ -295,13 +360,14 @@ def _generate_split(
 def generate_heat_2d(
     dataset_cfg,
     grid_cfg,
-    physics_cfg,
+    material_cfg,
     boundary_cfg,
     geometry_cfg,
     process_cfg,
     heat_source_cfg,
     deposition_cfg,
     sampling_cfg,
+    numerics_cfg,
     output_cfg,
     seed_cfg,
 ):
@@ -324,19 +390,20 @@ def generate_heat_2d(
     os.makedirs(save_root, exist_ok=True)
 
     print("building additive heat solver...")
-    solver = HeatSolver(grid_cfg, physics_cfg, boundary_cfg, geometry_cfg, output_cfg)
+    solver = HeatSolver(grid_cfg, material_cfg, boundary_cfg, geometry_cfg, numerics_cfg, output_cfg)
     global_seed = seed_cfg["global_seed"]
 
     print(
         "process summary | "
+        f"material={material_cfg['name']} | size={grid_cfg['size']}^2 @ dx={grid_cfg['dx_mm']}mm | "
         f"substrate_rows={geometry_cfg['substrate_rows']} | num_layers={geometry_cfg['num_layers']} | "
-        f"layer_height={deposition_cfg['height']} | "
-        f"scan_speed_mode={process_cfg['scan_speed_mode']} | source_peak_mode={heat_source_cfg['peak_mode']} | "
-        f"source_radius={heat_source_cfg['radius']} | "
+        f"layer_height={deposition_cfg['height']}cell | "
+        f"P_nominal={heat_source_cfg['laser_power_W']}W | eta={heat_source_cfg['absorptivity']} | "
+        f"scan={process_cfg['scan_speed_mm_s']}mm/s | beam_r={heat_source_cfg['beam_radius_mm']}mm | "
         f"power_profile_mode={heat_source_cfg['power_profile_mode']} | "
         f"power_profile_mix={heat_source_cfg.get('power_profile_mix','') or '(single)'} | "
-        f"inter_layer_dwell={process_cfg['inter_layer_dwell']} | "
-        f"final_cooldown={process_cfg['final_cooldown']}"
+        f"dt={numerics_cfg['dt']}s | inter_layer_dwell={process_cfg['inter_layer_dwell']}s | "
+        f"final_cooldown={process_cfg['final_cooldown']}s"
     )
 
     for split in ("train", "val"):
@@ -362,7 +429,7 @@ def generate_heat_2d(
             arrays,
             dataset_cfg,
             grid_cfg,
-            physics_cfg,
+            material_cfg,
             boundary_cfg,
             geometry_cfg,
             process_cfg,
@@ -412,7 +479,8 @@ def generate_navier_stokes(args):
 def main():
     parser = argparse.ArgumentParser(description="dataset generation entrypoint")
     parser.add_argument("--dataset", choices=["heat_2d", "navier_stocks"], default="heat_2d")
-    parser.add_argument("--config", type=str, default="config.txt")
+    parser.add_argument("--config", type=str, default="configs/ded_316L",
+                        help="配置文件夹(合并其中所有 *.ini)或单个配置文件")
     parser.add_argument("--num_samples_train", type=int, default=None)
     parser.add_argument("--num_samples_val", type=int, default=None)
     parser.add_argument("--save_path", type=str, default=None)
@@ -439,27 +507,29 @@ def main():
         (
             dataset_cfg,
             grid_cfg,
-            physics_cfg,
+            material_cfg,
             boundary_cfg,
             geometry_cfg,
             process_cfg,
             heat_source_cfg,
             deposition_cfg,
             sampling_cfg,
+            numerics_cfg,
             output_cfg,
             seed_cfg,
         ) = configs
-        apply_overrides(dataset_cfg, physics_cfg, seed_cfg, heat_source_cfg, output_cfg, args)
+        apply_overrides(dataset_cfg, seed_cfg, heat_source_cfg, output_cfg, args)
         generate_heat_2d(
             dataset_cfg,
             grid_cfg,
-            physics_cfg,
+            material_cfg,
             boundary_cfg,
             geometry_cfg,
             process_cfg,
             heat_source_cfg,
             deposition_cfg,
             sampling_cfg,
+            numerics_cfg,
             output_cfg,
             seed_cfg,
         )
