@@ -317,7 +317,7 @@ def plot_sample_grid(ctx, save_dir=None):
         f"v={ctx['scan_speed']:.1f} | h={ctx['layer_height']} | layers={ctx['num_layers']}",
         fontsize=14,
     )
-    fig.colorbar(temp_mappable, ax=axes.ravel().tolist(), shrink=0.85, label="Temperature")
+    fig.colorbar(temp_mappable, ax=axes.ravel().tolist(), shrink=0.85, label="Temperature (K)")
     if save_dir:
         os.makedirs(save_dir, exist_ok=True)
         out_path = os.path.join(save_dir, f"{ctx['sample_tag']}.png")
@@ -398,7 +398,7 @@ def animate_sample(ctx, save_dir=None, fps=8, interval_ms=120):
             overlay_contour_state["artists"] = [contour] if contour is not None else []
         overlay_center = _draw_center(overlay_ax, centers[0] if centers is not None else None)
 
-    fig.colorbar(im_temp, ax=axes.ravel().tolist(), shrink=0.85, label="Temperature")
+    fig.colorbar(im_temp, ax=axes.ravel().tolist(), shrink=0.85, label="Temperature (K)")
     suptitle = fig.suptitle(_format_frame_title(ctx, 0), fontsize=13)
 
     power_dot = None
@@ -407,7 +407,7 @@ def animate_sample(ctx, save_dir=None, fps=8, interval_ms=120):
         ft = np.asarray(ctx["frame_times"], dtype=np.float64)
         power_ax.plot(ft, frame_power_series, color="tab:red", lw=1.3)
         power_ax.set_xlabel("time (s)")
-        power_ax.set_ylabel("source peak P(t)")
+        power_ax.set_ylabel("laser power P(t) [W]")
         power_ax.set_xlim(float(ft[0]), float(ft[-1]))
         pmin = float(np.min(frame_power_series))
         pmax = float(np.max(frame_power_series))

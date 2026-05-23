@@ -96,8 +96,8 @@ def plot_power_curves(frame_times, frame_power, save_dir, split,
                 color=_MODE_COLORS.get(mode, "k"), label=label)
     if ylim is not None:
         ax.set_ylim(*ylim)
-    ax.set_xlabel("time")
-    ax.set_ylabel("applied source peak power")
+    ax.set_xlabel("time (s)")
+    ax.set_ylabel("laser power P(t) [W]")
     ax.set_title(f"power curves overlay | split={split} | n={num_samples}")
     ax.legend(fontsize=8)
     fig.tight_layout()
