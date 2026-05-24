@@ -1,38 +1,56 @@
-"""并行 + 分片数据生成（路线 A）。
+"""并行数据生成（路线 A）：多进程并行算样本，最后合并成**单个** train/val npz。
 
-把 main.py 的串行样本循环并行化：multiprocessing 起 W 个 worker，每个 worker 独立
-构造 HeatSolver、生成分配到的样本子集、存成一个分片 npz。物理逻辑完全复用
-heat_equation.generate_sample，与 main.py 串行结果**逐位一致**（每样本仍用
-make_child_rng(seed, split, global_idx)，power mode 由主进程统一分配后按片下发）。
-
-输出：{save_path}/{name}/{name}_{split}_shardNNN.npz，每片同构 [K, ...]（K=shard_size）。
-训练侧按多片加载（glob shard*）。shard_size=1 即 per-sample。
+并行内部把样本切成临时分片，每个 worker 独立构造 HeatSolver、生成一个分片；
+所有分片完成后主进程合并成单文件 {name}_{split}.npz（与 main.py 串行输出同结构），
+再删除临时分片。物理逻辑完全复用 heat_equation.generate_sample，结果与串行
+**逐位一致**（每样本仍用 make_child_rng(seed, split, global_idx)，power mode 由
+主进程统一分配后按片下发）。
 
 用法：
-  # 生产（服务器 72 核，完整 40 层 700 帧，config 里 num_samples_train/val）
-  python generate_parallel.py --workers 72 --shard_size 25
+  # 生产（服务器 72 核，完整 40 层 700 帧）
+  python generate_parallel.py --workers 72 --num_samples_train 150 --num_samples_val 50
   # 快速验证（小规模，override 层数/帧数）
-  python generate_parallel.py --workers 4 --shard_size 2 \
-      --num_samples_train 4 --num_samples_val 2 --num_layers 2 --num_frames 12 \
-      --save_path ./__verify_out
+  python generate_parallel.py --workers 4 --num_samples_train 6 --num_samples_val 2 \
+      --num_layers 1 --num_frames 6 --save_path ./__verify_out
 """
+import argparse
+import math
 import os
+import shutil
 
 # 并行关键：每进程限制 BLAS/OpenMP 为单线程，避免 W 个进程 × 多线程 BLAS 超额订阅 CPU
 # （72 进程时尤其致命，会让吞吐不升反降）。必须在 import numpy 之前设置。
 for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(_v, "1")
 
-import argparse
-import math
+import glob
 import multiprocessing as mp
 import time
 
 import numpy as np
 
+try:
+    from tqdm import tqdm
+except ImportError:  # pragma: no cover
+    def tqdm(*a, **k):
+        class _Dummy:
+            def __init__(self, *a, **k):
+                pass
+            def update(self, n=1):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                pass
+        return _Dummy()
+
 from main import _init_arrays, _save_dataset, apply_overrides, load_config
 from power_profile import MODE_CODES, assign_sample_modes, parse_power_profile_mix
 from utils import PROCESS_PARAM_NAMES, make_child_rng, sample_process_parameters
+
+TMP_SUBDIR = "_tmp_shards"
+# 合并时按样本维(axis 0)拼接的数组键；substrate_mask/process_param_names/config_* 取一份
+_ONCE_KEYS = ("substrate_mask", "process_param_names")
 
 
 def _apply_size_overrides(grid_cfg, geometry_cfg, deposition_cfg, numerics_cfg, num_layers, num_frames):
@@ -70,18 +88,16 @@ def _store_sample(arrays, li, sample, mode, output_cfg, dtype):
 
 
 def _generate_shard(task):
-    """worker：生成一个分片。task 全部为可 pickle 的基本类型。"""
+    """worker：生成一个临时分片。task 全部为可 pickle 的基本类型。"""
     from heat_equation import HeatSolver, generate_sample
 
     (config_path, split, shard_id, sample_indices, modes_sub,
-     save_root, num_layers_ov, num_frames_ov, num_train_ov, num_val_ov,
-     seed_ov, mode_ov) = task
+     tmp_dir, num_layers_ov, num_frames_ov, seed_ov, mode_ov) = task
 
     cfgs = load_config(config_path)
     (dataset_cfg, grid_cfg, material_cfg, boundary_cfg, geometry_cfg, process_cfg,
      heat_source_cfg, deposition_cfg, sampling_cfg, numerics_cfg, output_cfg, seed_cfg) = cfgs
 
-    # 复现主进程对 config 的覆盖（power mode / seed），保证 worker 内 sampling 与主进程一致
     if seed_ov is not None:
         seed_cfg["global_seed"] = seed_ov
     if mode_ov is not None:
@@ -104,20 +120,20 @@ def _generate_shard(task):
         )
         _store_sample(arrays, li, sample, modes_sub[li], output_cfg, dtype)
 
-    out_file = os.path.join(save_root, f"{dataset_cfg['name']}_{split}_shard{shard_id:03d}.npz")
+    out_file = os.path.join(tmp_dir, f"{dataset_cfg['name']}_{split}_shard{shard_id:04d}.npz")
     _save_dataset(
         out_file, arrays, dataset_cfg, grid_cfg, material_cfg, boundary_cfg, geometry_cfg,
         process_cfg, heat_source_cfg, deposition_cfg, sampling_cfg, output_cfg, seed_cfg, numerics_cfg,
     )
-    return shard_id, split, len(sample_indices), out_file
+    return split, shard_id, len(sample_indices)
 
 
-def _build_tasks(config_path, args, save_root, shard_size):
-    """主进程：按 split 分配 power mode，再切分片，构造 worker 任务列表。"""
+def _build_tasks(config_path, args, tmp_dir, shard_size):
+    """主进程：按 split 分配 power mode，再切临时分片，构造 worker 任务列表。"""
     cfgs = load_config(config_path)
-    (dataset_cfg, grid_cfg, material_cfg, boundary_cfg, geometry_cfg, process_cfg,
-     heat_source_cfg, deposition_cfg, sampling_cfg, numerics_cfg, output_cfg, seed_cfg) = cfgs
-    apply_overrides(dataset_cfg, seed_cfg, heat_source_cfg, output_cfg, args)  # num_samples/seed/power_mode
+    (dataset_cfg, _grid, _mat, _bnd, _geo, _proc,
+     heat_source_cfg, _dep, _samp, _num, output_cfg, seed_cfg) = cfgs
+    apply_overrides(dataset_cfg, seed_cfg, heat_source_cfg, output_cfg, args)
 
     global_seed = seed_cfg["global_seed"]
     default_mode = str(heat_source_cfg.get("power_profile_mode", "constant")).strip().lower()
@@ -137,17 +153,40 @@ def _build_tasks(config_path, args, save_root, shard_size):
             idx = list(range(start, min(start + shard_size, n)))
             tasks.append((
                 config_path, split, shard_id, idx, [sample_modes[i] for i in idx],
-                save_root, args.num_layers, args.num_frames,
-                args.num_samples_train, args.num_samples_val,
-                seed_cfg["global_seed"],
-                args.power_profile_mode,
+                tmp_dir, args.num_layers, args.num_frames,
+                seed_cfg["global_seed"], args.power_profile_mode,
             ))
             shard_id += 1
     return tasks, dataset_cfg, counts
 
 
+def _merge_split(tmp_dir, save_root, dataset_cfg, split):
+    """把某 split 的所有临时分片合并成单个 {name}_{split}.npz。"""
+    name = dataset_cfg["name"]
+    files = sorted(glob.glob(os.path.join(tmp_dir, f"{name}_{split}_shard*.npz")))
+    if not files:
+        return None, 0
+    acc, once, metas = {}, {}, []
+    for f in files:
+        with np.load(f, allow_pickle=True) as z:
+            for k in z.files:
+                if k == "metas":
+                    metas.extend(z[k].tolist())
+                elif k.startswith("config_") or k in _ONCE_KEYS:
+                    once.setdefault(k, z[k])
+                else:
+                    acc.setdefault(k, []).append(z[k])
+    payload = {k: np.concatenate(v, axis=0) for k, v in acc.items()}
+    payload.update(once)
+    payload["config_dataset"] = str(dataset_cfg)   # 修正 num_samples 为本次实际值
+    payload["metas"] = np.array(metas)
+    out_file = os.path.join(save_root, f"{name}_{split}.npz")
+    np.savez_compressed(out_file, **payload)
+    return out_file, len(metas)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="并行+分片 DED 数据生成")
+    parser = argparse.ArgumentParser(description="并行 DED 数据生成（输出单个 train/val npz）")
     parser.add_argument("--config", type=str, default="configs/ded_316L")
     parser.add_argument("--num_samples_train", type=int, default=None)
     parser.add_argument("--num_samples_val", type=int, default=None)
@@ -158,27 +197,28 @@ def main():
     parser.add_argument("--power_plots", dest="power_plots", action="store_true", default=None)
     parser.add_argument("--no_power_plots", dest="power_plots", action="store_false")
     parser.add_argument("--shard_size", type=int, default=None,
-                        help="每片样本数；默认自动=ceil(总样本/workers)，使分片数≈workers、并行度最大。"
-                             "注意：并行单位是分片，分片越大并行度越低。")
+                        help="并行分片粒度（仅影响并行度，不影响最终输出）；默认自动=ceil(总样本/workers)")
     parser.add_argument("--workers", type=int, default=None, help="进程数（默认 os.cpu_count()）")
     parser.add_argument("--num_layers", type=int, default=None, help="仅测试用：覆盖层数")
     parser.add_argument("--num_frames", type=int, default=None, help="仅测试用：覆盖帧数")
     args = parser.parse_args()
 
     config_path = os.path.abspath(args.config)
-    # 仅为取 save_path/name
     cfgs = load_config(config_path)
     dataset_cfg, seed_cfg, heat_source_cfg, output_cfg = cfgs[0], cfgs[11], cfgs[6], cfgs[10]
     apply_overrides(dataset_cfg, seed_cfg, heat_source_cfg, output_cfg, args)
     save_root = os.path.join(args.save_path or dataset_cfg["save_path"], dataset_cfg["name"])
     os.makedirs(save_root, exist_ok=True)
+    tmp_dir = os.path.join(save_root, TMP_SUBDIR)
+    if os.path.isdir(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    os.makedirs(tmp_dir, exist_ok=True)
 
-    # 并行单位是分片。自动 shard_size 使 分片数≈workers，吃满核（除非用户显式指定）。
     workers = args.workers or os.cpu_count()
     total_n = int(dataset_cfg["num_samples_train"]) + int(dataset_cfg["num_samples_val"])
     shard_size = args.shard_size if args.shard_size else max(1, math.ceil(total_n / max(workers, 1)))
 
-    tasks, dataset_cfg, counts = _build_tasks(config_path, args, save_root, shard_size)
+    tasks, dataset_cfg, counts = _build_tasks(config_path, args, tmp_dir, shard_size)
     workers = max(1, min(workers, len(tasks)))
 
     print(f"[parallel] save_root={save_root}")
@@ -188,13 +228,21 @@ def main():
 
     t0 = time.time()
     ctx = mp.get_context("spawn")
-    done = 0
     with ctx.Pool(workers) as pool:
-        for shard_id, split, k, path in pool.imap_unordered(_generate_shard, tasks):
-            done += 1
-            print(f"  [{done}/{len(tasks)}] {split} shard{shard_id:03d} ({k} samples) -> {os.path.basename(path)}",
-                  flush=True)
-    print(f"[parallel] all shards done in {time.time()-t0:.1f}s", flush=True)
+        with tqdm(total=total_n, desc="generate", unit="sample", dynamic_ncols=True) as pbar:
+            for split, shard_id, k in pool.imap_unordered(_generate_shard, tasks):
+                pbar.update(k)
+    print(f"[parallel] solve done in {time.time()-t0:.1f}s; merging shards -> single npz ...", flush=True)
+
+    for split in ("train", "val"):
+        if counts.get(split, 0) <= 0:
+            continue
+        out_file, n = _merge_split(tmp_dir, save_root, dataset_cfg, split)
+        size_mb = os.path.getsize(out_file) / 1e6 if out_file else 0.0
+        print(f"  merged {split}: {n} samples -> {out_file} ({size_mb:.1f} MB)", flush=True)
+
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    print(f"[parallel] all done in {time.time()-t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":
