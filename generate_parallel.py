@@ -16,9 +16,15 @@ make_child_rng(seed, split, global_idx)，power mode 由主进程统一分配后
       --num_samples_train 4 --num_samples_val 2 --num_layers 2 --num_frames 12 \
       --save_path ./__verify_out
 """
+import os
+
+# 并行关键：每进程限制 BLAS/OpenMP 为单线程，避免 W 个进程 × 多线程 BLAS 超额订阅 CPU
+# （72 进程时尤其致命，会让吞吐不升反降）。必须在 import numpy 之前设置。
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+
 import argparse
 import multiprocessing as mp
-import os
 import time
 
 import numpy as np
