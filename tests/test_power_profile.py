@@ -118,3 +118,22 @@ def test_assign_sample_modes_empty_uses_default():
     from power_profile import assign_sample_modes
     modes = assign_sample_modes([], "fourier", 10, np.random.default_rng(0))
     assert modes == ["fourier"] * 10
+
+
+def test_assign_sample_modes_round_robin():
+    from collections import Counter
+    from power_profile import parse_power_profile_mix, assign_sample_modes
+    mix = parse_power_profile_mix("constant:1, gp:1, fourier:1, spline:1")
+    modes = assign_sample_modes(mix, "constant", 10, np.random.default_rng(0), order="round_robin")
+    # 循环交错：按 mix 顺序，每 4 个含各类型一次
+    assert modes[:8] == ["constant", "gp", "fourier", "spline", "constant", "gp", "fourier", "spline"]
+    assert modes[8:] == ["constant", "gp"]              # 末尾不满一组按循环继续
+    c = Counter(modes[:8])                              # 任意完整前缀类型均衡
+    assert all(c[m] == 2 for m in ["constant", "gp", "fourier", "spline"])
+
+
+def test_assign_sample_modes_blocked():
+    from power_profile import parse_power_profile_mix, assign_sample_modes
+    mix = parse_power_profile_mix("constant:1, gp:1")
+    modes = assign_sample_modes(mix, "constant", 6, np.random.default_rng(0), order="blocked")
+    assert modes == ["constant", "constant", "constant", "gp", "gp", "gp"]   # 同类连续、不打乱

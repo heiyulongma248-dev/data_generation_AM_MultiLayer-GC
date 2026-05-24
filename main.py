@@ -157,6 +157,7 @@ def load_config(config_path):
         "power_fourier_modes": cfg.getint("heat_source", "power_fourier_modes", fallback=3),
         "power_spline_knots": cfg.getint("heat_source", "power_spline_knots", fallback=5),
         "power_profile_mix": cfg.get("heat_source", "power_profile_mix", fallback="").strip(),
+        "power_profile_order": cfg.get("heat_source", "power_profile_order", fallback="shuffle").strip().lower(),
     }
     deposition_cfg = {
         "height": float(layer_height_cells),
@@ -317,8 +318,9 @@ def _generate_split(
 
     mix = parse_power_profile_mix(heat_source_cfg.get("power_profile_mix", ""))
     default_mode = str(heat_source_cfg.get("power_profile_mode", "constant")).strip().lower()
+    order = str(heat_source_cfg.get("power_profile_order", "shuffle")).strip().lower()
     mode_rng = make_child_rng(global_seed, f"{split}__power_mode", 0)  # 专用流(split 标签区分)，不影响每样本生成 RNG
-    sample_modes = assign_sample_modes(mix, default_mode, num_samples, mode_rng)
+    sample_modes = assign_sample_modes(mix, default_mode, num_samples, mode_rng, order=order)
 
     for i in tqdm(range(num_samples), desc=f"generate_{split}"):
         rng = make_child_rng(global_seed, split, i)

@@ -144,17 +144,26 @@ def parse_power_profile_mix(raw):
     return pairs
 
 
-def assign_sample_modes(mix, default_mode, num_samples, rng):
+def assign_sample_modes(mix, default_mode, num_samples, rng, order="shuffle"):
     """把 num_samples 个样本分配到各模式，返回长度 num_samples 的模式字符串列表。
 
-    mix 为空 -> 全部 default_mode。否则按权重用最大余数法凑成精确整数个数，
-    再用 rng 确定性打散。rng 应是专用于模式分配的独立 Generator（不要复用每样本生成 RNG）。
+    mix 为空 -> 全部 default_mode。
+
+    order 控制排放方式：
+      - "round_robin": 按 mix 顺序循环交错(mode[i] = modes[i % len(modes)])，忽略权重、不打乱。
+                       每 len(modes) 个含每种类型各一次；取任意前缀类型都均衡，
+                       适合"只用前 N 个样本"的场景。shuffle 交给训练端。
+      - "blocked":     按权重(最大余数法)分配数量，同类型连续排列，不打乱。
+      - "shuffle"(默认): 按权重分配数量后用 rng 随机打散。
+    rng 应是专用于模式分配的独立 Generator（不要复用每样本生成 RNG）。
     """
     if num_samples <= 0:
         return []
     if not mix:
         return [str(default_mode)] * num_samples
     modes = [m for m, _ in mix]
+    if order == "round_robin":
+        return [modes[i % len(modes)] for i in range(num_samples)]
     weights = np.array([w for _, w in mix], dtype=np.float64)
     ideal = weights / float(weights.sum()) * num_samples
     counts = np.floor(ideal).astype(int)
@@ -166,5 +175,7 @@ def assign_sample_modes(mix, default_mode, num_samples, rng):
     assignment = []
     for mode, c in zip(modes, counts):
         assignment.extend([mode] * int(c))
+    if order == "blocked":
+        return assignment
     perm = rng.permutation(len(assignment))
     return [assignment[k] for k in perm]

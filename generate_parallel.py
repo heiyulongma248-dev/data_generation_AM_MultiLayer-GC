@@ -137,6 +137,7 @@ def _build_tasks(config_path, args, tmp_dir, shard_size):
 
     global_seed = seed_cfg["global_seed"]
     default_mode = str(heat_source_cfg.get("power_profile_mode", "constant")).strip().lower()
+    order = str(heat_source_cfg.get("power_profile_order", "shuffle")).strip().lower()
     mix = parse_power_profile_mix(heat_source_cfg.get("power_profile_mix", ""))
 
     tasks = []
@@ -147,7 +148,7 @@ def _build_tasks(config_path, args, tmp_dir, shard_size):
         if n <= 0:
             continue
         mode_rng = make_child_rng(global_seed, f"{split}__power_mode", 0)
-        sample_modes = assign_sample_modes(mix, default_mode, n, mode_rng)
+        sample_modes = assign_sample_modes(mix, default_mode, n, mode_rng, order=order)
         shard_id = 0
         for start in range(0, n, shard_size):
             idx = list(range(start, min(start + shard_size, n)))

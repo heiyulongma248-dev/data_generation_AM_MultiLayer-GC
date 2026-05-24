@@ -49,7 +49,8 @@ def _run(tmp_path, name, overrides):
 
 
 def test_constant_physical_melts_and_flat(tmp_path):
-    npz = _run(tmp_path, "vp_const", [("heat_source", "power_profile_mode", "constant")])
+    npz = _run(tmp_path, "vp_const", [("heat_source", "power_profile_mode", "constant"),
+                                      ("heat_source", "power_profile_mix", "")])
     fp = npz["frame_power"]
     assert fp.shape == (1, 10)
     dep = fp[0][fp[0] > 0.0]
@@ -69,6 +70,7 @@ def test_fourier_physical_varies_within_range(tmp_path):
         tmp_path,
         "vp_four",
         [("heat_source", "power_profile_mode", "fourier"),
+         ("heat_source", "power_profile_mix", ""),
          ("heat_source", "power_amp_range", "150.0, 250.0")],
     )
     fp = npz["frame_power"]
