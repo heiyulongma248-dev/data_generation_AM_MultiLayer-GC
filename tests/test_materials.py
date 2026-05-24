@@ -105,7 +105,8 @@ def test_latent_integral_equals_L():
     Ts, Tl, L = 1658.0, 1723.0, 260000.0
     T = np.linspace(Ts - 50, Tl + 50, 200001)
     extra = m.cp(T) - m.cp_sensible(T)       # 等效比热鼓包
-    area = np.trapz(extra, T)                # ∫ (cp_eff - cp_sens) dT 应 = L
+    _trapz = getattr(np, "trapezoid", None) or np.trapz   # numpy>=2 用 trapezoid，1.x 回退 trapz
+    area = _trapz(extra, T)                  # ∫ (cp_eff - cp_sens) dT 应 = L
     assert abs(area - L) / L < 1e-3
 
 
