@@ -79,6 +79,8 @@ def load_config(config_path):
         "size": size,
         "dx": dx_m,                       # 物理 [m]，给求解器拉普拉斯
         "dx_mm": dx_mm,
+        "domain_width_mm": domain_w,      # 物理域宽 [mm]（PINN 烘常数用）
+        "domain_height_mm": domain_h,     # 物理域高 [mm]
         "dt": numerics_cfg["dt"],
         "dt_internal": numerics_cfg["dt"],  # 兼容别名
         "num_frames": numerics_cfg["num_frames"],
@@ -111,7 +113,8 @@ def load_config(config_path):
         "substrate_rows": substrate_rows,
         "num_layers": num_layers,
         "part_height_max": num_layers * layer_height_cells,
-        "wall_thickness_m": wall_thickness_m,
+        "wall_thickness_m": wall_thickness_m,                  # [m] 求解器内部用
+        "wall_thickness_mm": cfg.getfloat("geometry", "wall_thickness_mm"),  # [mm] PINN 烘常数用
     }
 
     # ---- 工艺：mm/s, mm -> cells ----
@@ -270,6 +273,7 @@ def _save_dataset(
     sampling_cfg,
     output_cfg,
     seed_cfg,
+    numerics_cfg,
 ):
     payload = dict(arrays)
     payload["metas"] = np.array([json.dumps(meta) for meta in arrays["metas"]])
@@ -284,6 +288,7 @@ def _save_dataset(
     payload["config_sampling"] = str(sampling_cfg)
     payload["config_output"] = str(output_cfg)
     payload["config_seed"] = str(seed_cfg)
+    payload["config_numerics"] = str(numerics_cfg)   # dt_s/num_frames/time_scheme/nonlinear_iters
     np.savez_compressed(out_file, **payload)
     print(f"saved: {out_file} | inputs={arrays['inputs'].shape} | solutions={arrays['solutions'].shape}")
 
@@ -439,6 +444,7 @@ def generate_heat_2d(
             sampling_cfg,
             output_cfg,
             seed_cfg,
+            numerics_cfg,
         )
         if output_cfg.get("save_power_plots", True):
             try:

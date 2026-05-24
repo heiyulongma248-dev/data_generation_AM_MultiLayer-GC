@@ -384,7 +384,7 @@ def generate_sample(
         power_fn=power_fn,
     )
     param_names, param_values = process_param_vector(
-        boundary_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg
+        boundary_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg, grid_cfg["dx_mm"]
     )
 
     meta = copy.deepcopy(meta)

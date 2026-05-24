@@ -8,17 +8,19 @@ except ImportError:  # pragma: no cover
     torch = None
 
 
+# 工艺参数向量列名与单位。长度相关量统一为 mm(带 _mm 后缀)；
+# source_row / substrate_rows 是网格行号/行数(定位用)，按契约保持"格"不转 mm。
 PROCESS_PARAM_NAMES = [
-    "scan_speed",
-    "source_peak_W",
-    "source_radius",
-    "layer_height",
-    "absorptivity",
-    "delta",
-    "h_conv",
-    "h_bottom",
-    "source_row",
-    "substrate_rows",
+    "scan_speed_mm_s",   # mm/s   (= cells/s × dx_mm)
+    "source_peak_W",     # W
+    "source_radius_mm",  # mm     (= cells × dx_mm)
+    "layer_height_mm",   # mm     (= cells × dx_mm)
+    "absorptivity",      # 无量纲
+    "delta_mm",          # mm     (= cells × dx_mm)
+    "h_conv",            # W/(m^2·K)
+    "h_bottom",          # W/(m^2·K)
+    "source_row",        # 格(行号)，网格定位用，不转 mm
+    "substrate_rows",    # 格(行数)，网格定位用，不转 mm
 ]
 
 PHASE_DEPOSITION = 0
@@ -593,21 +595,27 @@ def sample_process_parameters(process_cfg, heat_source_cfg, deposition_cfg, rng)
     return sampled_process, sampled_source, sampled_deposition
 
 
-def process_param_vector(boundary_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg):
-    layer_height = float(deposition_cfg["height"])
-    source_row = float(geometry_cfg["substrate_rows"] + int(round(layer_height)) - 1)
+def process_param_vector(boundary_cfg, geometry_cfg, process_cfg, heat_source_cfg, deposition_cfg, dx_mm):
+    """工艺参数代表性标量向量。长度相关量由"格"换算成 mm(×dx_mm)：
+    scan_speed[mm/s]、source_radius[mm]、layer_height[mm]、delta[mm]。
+    source_row/substrate_rows 是网格行号/行数(定位用)，按契约保持"格"，不转 mm。
+    列名与单位见 PROCESS_PARAM_NAMES。
+    """
+    dx_mm = float(dx_mm)
+    layer_height_cells = float(deposition_cfg["height"])
+    source_row = float(geometry_cfg["substrate_rows"] + int(round(layer_height_cells)) - 1)  # 行号(格)
     values = np.array(
         [
-            float(process_cfg["scan_speed"]),
-            float(heat_source_cfg["peak_value"]),
-            float(heat_source_cfg["radius"]),
-            layer_height,
-            float(heat_source_cfg.get("absorptivity", 0.0)),
-            float(process_cfg.get("delta", 0.0)),
-            float(boundary_cfg.get("h_conv", 0.0)),
-            float(boundary_cfg.get("h_bottom", 0.0)),
-            source_row,
-            float(geometry_cfg["substrate_rows"]),
+            float(process_cfg["scan_speed"]) * dx_mm,          # cells/s -> mm/s
+            float(heat_source_cfg["peak_value"]),              # W
+            float(heat_source_cfg["radius"]) * dx_mm,          # cells -> mm
+            layer_height_cells * dx_mm,                        # cells -> mm
+            float(heat_source_cfg.get("absorptivity", 0.0)),   # 无量纲
+            float(process_cfg.get("delta", 0.0)) * dx_mm,      # cells -> mm
+            float(boundary_cfg.get("h_conv", 0.0)),            # W/(m^2·K)
+            float(boundary_cfg.get("h_bottom", 0.0)),          # W/(m^2·K)
+            source_row,                                        # 格(行号)
+            float(geometry_cfg["substrate_rows"]),             # 格(行数)
         ],
         dtype=np.float64,
     )
