@@ -24,6 +24,7 @@ for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXP
     os.environ.setdefault(_v, "1")
 
 import argparse
+import math
 import multiprocessing as mp
 import time
 
@@ -111,7 +112,7 @@ def _generate_shard(task):
     return shard_id, split, len(sample_indices), out_file
 
 
-def _build_tasks(config_path, args, save_root):
+def _build_tasks(config_path, args, save_root, shard_size):
     """主进程：按 split 分配 power mode，再切分片，构造 worker 任务列表。"""
     cfgs = load_config(config_path)
     (dataset_cfg, grid_cfg, material_cfg, boundary_cfg, geometry_cfg, process_cfg,
@@ -132,8 +133,8 @@ def _build_tasks(config_path, args, save_root):
         mode_rng = make_child_rng(global_seed, f"{split}__power_mode", 0)
         sample_modes = assign_sample_modes(mix, default_mode, n, mode_rng)
         shard_id = 0
-        for start in range(0, n, args.shard_size):
-            idx = list(range(start, min(start + args.shard_size, n)))
+        for start in range(0, n, shard_size):
+            idx = list(range(start, min(start + shard_size, n)))
             tasks.append((
                 config_path, split, shard_id, idx, [sample_modes[i] for i in idx],
                 save_root, args.num_layers, args.num_frames,
@@ -156,7 +157,9 @@ def main():
                         choices=["constant", "gp", "fourier", "spline"])
     parser.add_argument("--power_plots", dest="power_plots", action="store_true", default=None)
     parser.add_argument("--no_power_plots", dest="power_plots", action="store_false")
-    parser.add_argument("--shard_size", type=int, default=25, help="每个分片的样本数（=1 即 per-sample）")
+    parser.add_argument("--shard_size", type=int, default=None,
+                        help="每片样本数；默认自动=ceil(总样本/workers)，使分片数≈workers、并行度最大。"
+                             "注意：并行单位是分片，分片越大并行度越低。")
     parser.add_argument("--workers", type=int, default=None, help="进程数（默认 os.cpu_count()）")
     parser.add_argument("--num_layers", type=int, default=None, help="仅测试用：覆盖层数")
     parser.add_argument("--num_frames", type=int, default=None, help="仅测试用：覆盖帧数")
@@ -170,13 +173,17 @@ def main():
     save_root = os.path.join(args.save_path or dataset_cfg["save_path"], dataset_cfg["name"])
     os.makedirs(save_root, exist_ok=True)
 
-    tasks, dataset_cfg, counts = _build_tasks(config_path, args, save_root)
+    # 并行单位是分片。自动 shard_size 使 分片数≈workers，吃满核（除非用户显式指定）。
     workers = args.workers or os.cpu_count()
+    total_n = int(dataset_cfg["num_samples_train"]) + int(dataset_cfg["num_samples_val"])
+    shard_size = args.shard_size if args.shard_size else max(1, math.ceil(total_n / max(workers, 1)))
+
+    tasks, dataset_cfg, counts = _build_tasks(config_path, args, save_root, shard_size)
     workers = max(1, min(workers, len(tasks)))
 
     print(f"[parallel] save_root={save_root}")
     print(f"[parallel] samples train={counts.get('train',0)} val={counts.get('val',0)} | "
-          f"shard_size={args.shard_size} | shards={len(tasks)} | workers={workers} | "
+          f"shard_size={shard_size} | shards={len(tasks)} | workers={workers} | "
           f"override(layers={args.num_layers}, frames={args.num_frames})", flush=True)
 
     t0 = time.time()
